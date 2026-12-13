@@ -24,6 +24,8 @@ build-*/
 
 # 备份与归档
 backup/
+_local_review/
+_version_archives/
 _old_archive.zip
 
 # 模板图片（自动解压，忽略子目录）
@@ -76,3 +78,23 @@ pip-log.txt
 
 # 编译扩展
 *.so
+
+# Local runtime and regression test outputs
+config.*.json
+*.tmp
+*.lock
+coverage.xml
+
+# Local packages, executables and assistant credentials
+*.exe
+*.zip
+*.7z
+*.rar
+.agents/
+.codex/
+.aws/
+
+# Personal templates and local dependency caches
+Switcher/imgs/acc_*.png
+.pip-cache/
+.pyinstaller-cache/

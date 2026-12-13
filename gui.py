@@ -3,8 +3,14 @@ import os
 import sys
 import json
 import threading
+import queue
+import copy
+import gc
+from pathlib import Path
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
+
+from gameauto.ai_providers import EFFORT_DEFAULTS, EFFORTS, PRESETS
 
 # ===== 全局字体配置 =====
 # 引入现代化无衬线字体，增强秩序感
@@ -139,8 +145,9 @@ def _is_light(hex_color: str) -> bool:
 class LogViewer(ctk.CTkFrame):
     """实时日志查看器 - 彩色分级显示"""
 
-    def __init__(self, master, **kwargs):
+    def __init__(self, master, max_lines=3000, **kwargs):
         super().__init__(master, **kwargs)
+        self.max_lines = max_lines
 
         self.textbox = ctk.CTkTextbox(
             self,
@@ -170,9 +177,10 @@ class LogViewer(ctk.CTkFrame):
         tag = level if level in LOG_LEVEL_COLORS else "INFO"
         self.textbox.insert("end", message + "\n", tag)
         self._line_count += 1
-        if self._line_count > 5000:
-            self.textbox.delete("1.0", "2.0")
-            self._line_count -= 1
+        actual_lines = int(self.textbox.index("end-1c").split(".")[0])
+        if actual_lines > self.max_lines:
+            self.textbox.delete("1.0", f"{actual_lines - self.max_lines + 1}.0")
+            self._line_count = self.max_lines
         self.textbox.configure(state="disabled")
         self.textbox.see("end")
 
@@ -189,6 +197,7 @@ class StringListEditor(ctk.CTkFrame):
     def __init__(self, master, **kwargs):
         super().__init__(master, **kwargs)
         self._items = []
+        self._entries = []
         self._item_frames = []
 
         self.grid_columnconfigure(0, weight=1)
@@ -222,7 +231,7 @@ class StringListEditor(ctk.CTkFrame):
             self._add_item(item)
 
     def get_items(self) -> list:
-        return [item for item in self._items if item.strip()]
+        return [entry.get().strip() for entry in self._entries if entry.get().strip()]
 
     def _add_item(self, value: str = ""):
         row = len(self._item_frames)
@@ -248,11 +257,7 @@ class StringListEditor(ctk.CTkFrame):
 
         self._item_frames.append(frame)
         self._items.append(value)
-
-        def on_change(_, e=entry, idx=row):
-            if idx < len(self._items):
-                self._items[idx] = e.get()
-        entry.bind("<KeyRelease>", on_change)
+        self._entries.append(entry)
 
     def _remove_item(self, frame, entry):
         if frame in self._item_frames:
@@ -260,13 +265,17 @@ class StringListEditor(ctk.CTkFrame):
             if idx < len(self._items):
                 self._items.pop(idx)
             self._item_frames.pop(idx)
+            self._entries.pop(idx)
             frame.destroy()
+            for row, item in enumerate(self._item_frames):
+                item.grid(row=row)
 
     def clear(self):
         for frame in self._item_frames:
             frame.destroy()
         self._item_frames.clear()
         self._items.clear()
+        self._entries.clear()
 
 
 class GameAutoGUI(ctk.CTk):
@@ -274,11 +283,18 @@ class GameAutoGUI(ctk.CTk):
 
     def __init__(self, config: dict):
         super().__init__()
-        self.config = config
+        self.config = copy.deepcopy(config)
+        self._events = queue.Queue(maxsize=10000)
+        self._closing = False
+        self._task_generation = 0
+        self._auto_exit_after_id = None
+        self._auto_exit_token = 0
         self._runner = None
         self._TaskRunner = None
         self._import_error = None
         self._theme = config.get("_theme", "暗夜绿")
+        if self._theme not in THEMES:
+            self._theme = "暗夜绿"
 
         # 应用主题外观
         global COLORS, LOG_LEVEL_COLORS, _current_theme_name
@@ -298,13 +314,14 @@ class GameAutoGUI(ctk.CTk):
         except ImportError as e:
             self._import_error = str(e)
 
-        self.title("🎮 GameAuto Daily v2.1")
+        self.title("🎮 GameAuto Daily v3.0")
         self.geometry("1400x850")
         self.minsize(1100, 650)
         self.configure(fg_color=COLORS["bg"])
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(80, self._drain_events)
 
     def _build_ui(self):
         # ---- 顶部标题栏 ----
@@ -386,11 +403,11 @@ class GameAutoGUI(ctk.CTk):
             segmented_button_selected_color=COLORS["accent"],
             segmented_button_unselected_color=COLORS["bg"],
             segmented_button_unselected_hover_color=COLORS["border"],
-            segmented_button_font=ctk.CTkFont(FONT_FAMILY, 14, "bold"),
             text_color=COLORS["text"],
             text_color_disabled=COLORS["text_dim"],
             corner_radius=CORNER_MEDIUM,
         )
+        self._tabview._segmented_button.configure(font=ctk.CTkFont(FONT_FAMILY, 14, "bold"))
         self._tabview.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
         from config_manager import CONFIG_GROUPS
@@ -424,7 +441,7 @@ class GameAutoGUI(ctk.CTk):
             command=self._clear_log,
         ).pack(side="right")
 
-        self._log_viewer = LogViewer(right_panel, fg_color="transparent")
+        self._log_viewer = LogViewer(right_panel, max_lines=self.config.get("log_history_limit", 3000), fg_color="transparent")
         self._log_viewer.grid(row=0, column=0, sticky="nsew", padx=12, pady=(45, 12))
 
         # 计划任务状态
@@ -521,7 +538,7 @@ class GameAutoGUI(ctk.CTk):
                      "cleanup_wait_check", "window_activate_wait", "process_start_wait"}
 
         if group_key == "general":
-            run_keys = {"report_log_path", "auto_shutdown", "shutdown_timeout_seconds",
+            run_keys = {"report_log_path", "auto_shutdown", "auto_exit_on_finish", "shutdown_timeout_seconds",
                         "schedule_enabled", "schedule_time", "schedule_task_name",
                         "total_rounds", "round_interval"}
             sections = []
@@ -596,9 +613,16 @@ class GameAutoGUI(ctk.CTk):
                     self._config_widgets[key] = ("list", editor)
 
                 elif key == "ai_provider":
-                    var = ctk.StringVar(value=str(value) if value else "aliyun")
+                    var = ctk.StringVar(value=value)
+                    ctk.CTkOptionMenu(scroll_frame, values=list(PRESETS), variable=var, width=150,
+                                      command=self._select_ai_provider).grid(row=row, column=1, sticky="w", padx=4)
+                    self._config_widgets[key] = ("option", var)
+
+                elif key in EFFORT_DEFAULTS or key == "ww_account_strategy":
+                    var = ctk.StringVar(value=str(value))
+                    choices = list(EFFORTS) if key in EFFORT_DEFAULTS else ["external", "engine"]
                     ctk.CTkOptionMenu(
-                        scroll_frame, values=["aliyun"], variable=var, width=120, height=30,
+                        scroll_frame, values=choices, variable=var, width=120, height=30,
                         font=ctk.CTkFont(*FONT_DEFAULT), corner_radius=CORNER_SMALL,
                         fg_color=COLORS["bg"], button_color=COLORS["accent"],
                         text_color=COLORS["text"], button_hover_color=COLORS["border"],
@@ -631,6 +655,7 @@ class GameAutoGUI(ctk.CTk):
                     var = ctk.StringVar(value=str(value) if value else "")
                     ctk.CTkEntry(
                         scroll_frame, textvariable=var, height=30, font=ctk.CTkFont(*FONT_DEFAULT),
+                        show="*" if key in ("dingtalk_secret", "dingtalk_webhook") else "",
                         corner_radius=CORNER_SMALL,
                         fg_color=COLORS["bg"], text_color=COLORS["text"],
                         border_width=1, border_color=COLORS["border"],
@@ -675,22 +700,28 @@ class GameAutoGUI(ctk.CTk):
         ctk.set_appearance_mode(t["appearance"])
         ctk.set_default_color_theme(t["ctk_theme"])
 
-        # 保留当前已保存的配置（不读取 UI 中用户尚未确认的半成品修改）
-        saved_config = dict(self.config)
+        # Preserve unsaved form edits across theme changes.
+        saved_config = {**self.config, **self._read_config_from_ui()}
         saved_config["_theme"] = name
 
-        # 销毁并重建整个 UI
-        for child in self.winfo_children():
-            child.destroy()
+        # Release destroyed widgets and their fonts on the Tk thread. Otherwise
+        # a later worker allocation can run a Tk font finalizer off-thread.
+        self._destroy_ui()
+        gc.collect()
 
         self.config = saved_config
         self._build_ui()
+        if self._runner and self._runner.is_running():
+            self._emit("status", "running")
 
         # 仅持久化主题选择，不覆盖其他配置项
         from config_manager import load_config, save_config
-        disk_config = load_config()
-        disk_config["_theme"] = name
-        save_config(disk_config)
+        try:
+            disk_config = load_config()
+            disk_config["_theme"] = name
+            save_config(disk_config)
+        except (OSError, ValueError) as exc:
+            self._log_viewer.append(str(exc), "ERROR")
 
     # ===== 拖拽分栏 =====
 
@@ -710,7 +741,10 @@ class GameAutoGUI(ctk.CTk):
         """保存分栏位置到 config"""
         self.config["_splitter_pos"] = self._right_width
         from config_manager import save_config
-        save_config(self.config)
+        try:
+            save_config(self.config)
+        except (OSError, ValueError) as exc:
+            self._log_viewer.append(str(exc), "ERROR")
 
     def _browse_path(self, key, var, is_dir):
         if is_dir:
@@ -722,6 +756,19 @@ class GameAutoGUI(ctk.CTk):
             )
         if path:
             var.set(path)
+            if key in ("okww_exe", "maaend_exe", "oknte_exe"):
+                prefix = key[:-4]
+                for suffix, value in (("_path", str(Path(path).parent)), ("_log_dir", str(Path(path).parent / "logs"))):
+                    item = self._config_widgets.get(prefix + suffix)
+                    if item and not item[1].get().strip():
+                        item[1].set(value)
+
+    def _select_ai_provider(self, provider):
+        base, model, _ = PRESETS[provider]
+        for key, value in (("ai_base_url", base), ("ai_model", model), ("ai_input_price", "0"),
+                           ("ai_cached_price", "0"), ("ai_output_price", "0")):
+            self._config_widgets[key][1].set(value)
+        self._config_widgets["enable_ai_assist"][1].set(False)
 
     def _read_config_from_ui(self):
         config = {}
@@ -744,103 +791,94 @@ class GameAutoGUI(ctk.CTk):
                 config[key] = info[1].get()
         return config
 
-    def _refresh_schedule_status(self):
-        """刷新计划任务状态显示"""
+    def _emit(self, kind, *values):
         try:
-            from core.scheduler import task_exists, get_task_info
-            task_name = self.config.get("schedule_task_name", "GameAutoDaily")
-            if task_exists(task_name):
-                info = get_task_info(task_name)
-                next_run = info.get("next_run", "未知") if info else "未知"
-                self._schedule_status_label.configure(
-                    text=f"✅ 已创建 | 下次运行: {next_run}",
-                    text_color=COLORS["success"],
-                )
+            self._events.put_nowait((kind, values))
+        except queue.Full:
+            # Bound GUI memory; full detail remains in the local report.
+            try:
+                self._events.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._events.put_nowait((kind, values))
+            except queue.Full:
+                pass
+
+    def _drain_events(self):
+        for _ in range(200):
+            try:
+                kind, values = self._events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "log":
+                self._log_viewer.append(*values)
+            elif kind == "status":
+                status = values[0]
+                if len(values) > 1 and values[1] != self._task_generation:
+                    continue  # A prior run must not update or exit the new one.
+                labels = {"running": "运行中", "success": "完成", "failed": "失败", "cancelled": "已停止", "timeout": "超时", "shutdown_pending": "关机倒计时（停止可取消）"}
+                active = status in ("running", "shutdown_pending")
+                self._start_btn.configure(state="disabled" if active else "normal")
+                self._stop_btn.configure(state="normal" if active else "disabled")
+                self._status_label.configure(text="● " + labels.get(status, status), text_color=COLORS["warning"] if active else COLORS["success"] if status == "success" else COLORS["error"] if status in ("failed", "timeout") else COLORS["text_dim"])
+                if not active and not self._closing:
+                    self.deiconify()
+                    if status in ("success", "failed", "timeout"):
+                        self._schedule_auto_exit()
+            elif kind == "schedule":
+                info = values[0]
+                self._schedule_status_label.configure(text=("已创建 | 下次运行: " + info["next_run"]) if info else "未创建", text_color=COLORS["success"] if info else COLORS["text_dim"])
+        if not self._closing:
+            self.after(80, self._drain_events)
+
+    def _refresh_schedule_status(self):
+        name = self.config.get("schedule_task_name", "GameAutoDaily")
+        def work():
+            from core.scheduler import get_task_info
+            self._emit("schedule", get_task_info(name))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _persist(self, runtime=False):
+        from gameauto.config import normalize_config, save_config, validate_config, get_config_path
+        try:
+            cfg = normalize_config({**self.config, **self._read_config_from_ui()}, Path(get_config_path()).parent)
+            errors = validate_config(cfg, check_runtime=runtime)
+            if errors:
+                raise ValueError("\n".join(errors))
+            save_config(cfg)
+            self.config = cfg
+            return True
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("配置问题", str(exc))
+            return False
+
+    def _schedule_sync(self, enabled):
+        cfg = copy.deepcopy(self.config)
+        def work():
+            from core.scheduler import create_daily_task, delete_task, task_exists, get_task_info
+            if enabled:
+                ok = create_daily_task(cfg)
             else:
-                self._schedule_status_label.configure(
-                    text="❌ 未创建", text_color=COLORS["text_dim"],
-                )
-        except Exception:
-            self._schedule_status_label.configure(
-                text="⚠️ 无法查询", text_color=COLORS["warning"],
-            )
+                ok = not task_exists(cfg["schedule_task_name"]) or delete_task(cfg["schedule_task_name"])
+            self._emit("log", "计划任务已同步" if ok else "计划任务操作失败：检查路径、权限和执行时间", "INFO" if ok else "ERROR")
+            self._emit("schedule", get_task_info(cfg["schedule_task_name"]))
+        threading.Thread(target=work, daemon=True).start()
 
     def _schedule_create(self):
-        """立即创建计划任务 - 读取表单配置并写入 Windows 任务计划程序"""
-        new_config = self._read_config_from_ui()
-        self.config.update(new_config)
-
-        # 确保已启用
-        if not self.config.get("schedule_enabled", False):
-            if not messagebox.askyesno(
-                "确认启用",
-                "计划任务当前未启用。\n\n"
-                "点击「是」将自动启用并创建每日定时任务。"
-            ):
-                return
-            self.config["schedule_enabled"] = True
-            # 同步勾选 UI 中的复选框/开关
-            if "schedule_enabled" in self._config_widgets:
-                wtype, var = self._config_widgets["schedule_enabled"][:2]
-                if wtype == "bool":
-                    var.set(True)
-
-        time_str = self.config.get("schedule_time", "09:40")
-        task_name = self.config.get("schedule_task_name", "GameAutoDaily")
-
-        from core.scheduler import create_daily_task
-        from config_manager import save_config
-        save_config(self.config)
-
-        if create_daily_task(self.config):
-            self._log_viewer.append(
-                f"✅ 计划任务已创建: 每日 {time_str} 执行 [{task_name}]",
-                "SUCCESS",
-            )
-            messagebox.showinfo(
-                "创建成功",
-                f"Windows 计划任务已创建。\n\n"
-                f"任务名称: {task_name}\n"
-                f"执行时间: 每日 {time_str}\n"
-                f"权限级别: 最高权限\n\n"
-                f"可在 Windows「任务计划程序」中查看。"
-            )
-        else:
-            self._log_viewer.append("❌ 创建计划任务失败，请确认已以管理员身份运行", "ERROR")
-            messagebox.showerror(
-                "创建失败",
-                "无法创建 Windows 计划任务。\n\n"
-                "可能原因:\n"
-                "1. 未以管理员身份运行程序\n"
-                "2. 时间格式不正确（应为 HH:MM）\n"
-                "3. 系统安全策略阻止"
-            )
-        self._refresh_schedule_status()
+        self._config_widgets["schedule_enabled"][1].set(True)
+        if self._persist(runtime=True):
+            self._schedule_sync(True)
 
     def _schedule_delete(self):
-        task_name = self.config.get("schedule_task_name", "GameAutoDaily")
-        from core.scheduler import delete_task
-        if delete_task(task_name):
-            self._log_viewer.append(f"🗑️ 已删除计划任务 [{task_name}]", "INFO")
-        self._refresh_schedule_status()
+        self._config_widgets["schedule_enabled"][1].set(False)
+        if self._persist():
+            self._schedule_sync(False)
 
     def _save_config(self):
-        self.config.update(self._read_config_from_ui())
-        from config_manager import save_config
-        if save_config(self.config):
-            self._log_viewer.append("💾 配置已保存到 config.json", "SUCCESS")
-            self._save_splitter_pos()
-            # 同步计划任务
-            from core.scheduler import create_daily_task, task_exists, delete_task
-            if self.config.get("schedule_enabled", False):
-                create_daily_task(self.config)
-            else:
-                tn = self.config.get("schedule_task_name", "GameAutoDaily")
-                if task_exists(tn):
-                    delete_task(tn)
-            self._refresh_schedule_status()
-        else:
-            self._log_viewer.append("❌ 配置保存失败", "ERROR")
+        if self._persist():
+            self._log_viewer.append("配置已保存", "SUCCESS")
+            self._schedule_sync(self.config["schedule_enabled"])
 
     def _reset_config(self):
         if messagebox.askyesno("确认", "确定要恢复默认配置吗？当前配置将被覆盖。"):
@@ -856,7 +894,7 @@ class GameAutoGUI(ctk.CTk):
                 elif wtype == "list":
                     info[1].set_items(default_val)
                 elif wtype in ("option", "number", "str", "path_str"):
-                    info[1].set(str(default_val) if default_val else "")
+                    info[1].set(str(default_val) if default_val is not None else "")
             self._log_viewer.append("🔄 已恢复默认配置（请点击保存以持久化）", "WARN")
 
     def _start_task(self):
@@ -867,14 +905,14 @@ class GameAutoGUI(ctk.CTk):
             )
             return
 
-        self.config.update(self._read_config_from_ui())
-        from config_manager import save_config, validate_config
-        save_config(self.config)
-
-        errors = validate_config(self.config)
-        if errors:
-            messagebox.showwarning("配置问题", f"请先修正以下问题：\n\n" + "\n".join(errors))
+        if self._runner and self._runner.is_running():
             return
+        if not self._persist(runtime=True):
+            return
+
+        self._cancel_auto_exit()
+        self._task_generation += 1
+        generation = self._task_generation
 
         self._start_btn.configure(state="disabled")
         self._stop_btn.configure(state="normal")
@@ -884,55 +922,114 @@ class GameAutoGUI(ctk.CTk):
         self._runner = self._TaskRunner(
             config=self.config,
             log_callback=self._on_log,
-            status_callback=self._on_status_change,
+            status_callback=lambda status: self._on_status_change(status, generation),
         )
         self._runner.start()
 
         # 最小化 GUI，避免遮挡游戏画面导致模板匹配失败
-        self.after(1000, self.iconify)
+        self.after(1000, lambda: self.iconify() if self._runner and self._runner.is_running() else None)
 
     def _stop_task(self):
         """停止任务（非阻塞：发信号后轮询等待线程结束）"""
+        self._cancel_auto_exit()
         if self._runner:
             self._log_viewer.append("⏹️ 正在停止任务...", "WARN")
             self._runner.stop()
             self._stop_btn.configure(state="disabled")
             self._status_label.configure(text="● 停止中...", text_color=COLORS["warning"])
-            self._poll_stop()
-
-    def _poll_stop(self):
-        """轮询检查任务线程是否已退出"""
-        if self._runner and self._runner.is_running():
-            self.after(300, self._poll_stop)
-        else:
-            self.deiconify()
-            self._start_btn.configure(state="normal")
-            self._stop_btn.configure(state="disabled")
-            self._status_label.configure(text="● 已停止", text_color=COLORS["text_dim"])
-            self._log_viewer.append("⏹️ 任务已停止", "INFO")
+            # Final status arrives through the main-thread event queue.
 
     def _on_log(self, message, level="INFO"):
-        self.after(0, lambda: self._log_viewer.append(message, level))
+        self._emit("log", message, level)
 
-    def _on_status_change(self, status):
-        if status == "finished":
-            self.after(0, self.deiconify)
-            self.after(0, lambda: self._start_btn.configure(state="normal"))
-            self.after(0, lambda: self._stop_btn.configure(state="disabled"))
-            self.after(0, lambda: self._status_label.configure(
-                text="● 完成", text_color=COLORS["success"]))
+    def _on_status_change(self, status, generation=None):
+        self._emit("status", status, self._task_generation if generation is None else generation)
+
+    def _cancel_auto_exit(self):
+        self._auto_exit_token += 1
+        if self._auto_exit_after_id is not None:
+            self.after_cancel(self._auto_exit_after_id)
+            self._auto_exit_after_id = None
+
+    def _schedule_auto_exit(self):
+        if (not self.config.get("auto_exit_on_finish", False) or self._closing
+                or (self._runner and self._runner.is_running())):
+            return
+        self._cancel_auto_exit()
+        generation = self._task_generation
+        token = self._auto_exit_token
+        self._log_viewer.append("🚪 已启用自动退出，3 秒后退出程序...", "INFO")
+        self._auto_exit_after_id = self.after(3000, lambda: self._auto_exit(generation, token))
+
+    def _auto_exit(self, generation, token):
+        if generation != self._task_generation or token != self._auto_exit_token:
+            return
+        self._auto_exit_after_id = None
+        if (self._closing
+                or not self.config.get("auto_exit_on_finish", False)
+                or (self._runner and self._runner.is_running())):
+            return
+        self._save_splitter_pos()
+        self.destroy()
 
     def _clear_log(self):
         self._log_viewer.clear()
 
+    def _cancel_widget_timers(self, widget):
+        commands = set()
+        def collect(current):
+            commands.update(getattr(current, '_tclCommands', None) or ())
+            for child in current.winfo_children():
+                collect(child)
+        collect(widget)
+        for timer in self.tk.call('after', 'info'):
+            script = self.tk.call('after', 'info', timer)[0]
+            if script in commands:
+                self.tk.call('after', 'cancel', timer)
+
+    def _release_ui_references(self):
+        self._config_widgets.clear()
+        self._theme_btns.clear()
+        for name in ('_status_label', '_handle', '_tabview', '_log_viewer',
+                     '_schedule_status_label', '_start_btn', '_stop_btn'):
+            setattr(self, name, None)
+
+    def _destroy_ui(self):
+        for child in self.winfo_children():
+            self._cancel_widget_timers(child)
+            child.destroy()
+        self._release_ui_references()
+
+    def destroy(self):
+        self._closing = True
+        self._cancel_auto_exit()
+        # Tk timers outlive their registered commands unless explicitly
+        # cancelled, particularly when tests create another root afterward.
+        for timer in self.tk.call('after', 'info'):
+            self.tk.call('after', 'cancel', timer)
+        super().destroy()
+        self._release_ui_references()
+        gc.collect()
+
     def _on_close(self):
+        self._cancel_auto_exit()
         if self._runner and self._runner.is_running():
-            if messagebox.askyesno("确认", "任务正在运行中，确定退出吗？"):
-                self._runner.stop()
-            else:
+            if not messagebox.askyesno("确认", "任务正在运行。停止并完成进程清理后退出？"):
                 return
+            self._runner.stop()
+            self._closing = True
+            self._status_label.configure(text="正在停止并清理…")
+            self.after(100, self._close_when_stopped)
+            return
         self._save_splitter_pos()
         self.destroy()
+
+    def _close_when_stopped(self):
+        if self._runner and self._runner.is_running():
+            self.after(100, self._close_when_stopped)
+        else:
+            self._save_splitter_pos()
+            self.destroy()
 
 
 def launch_gui(config: dict = None):

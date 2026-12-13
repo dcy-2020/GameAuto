@@ -1,0 +1,10 @@
+[project]
+name = "gameauto-daily"
+version = "3.0.0"
+description = "Windows game daily-task orchestration"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
